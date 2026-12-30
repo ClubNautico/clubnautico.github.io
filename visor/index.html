@@ -119,7 +119,7 @@ const S = ['A', 'B'].map(letra => {
   const q = s => el.querySelector(s);
   q('b').textContent = letra;
   return { el, video: q('video'), canvas: q('canvas'), error: q('p'), titulo: q('.titulo'), propio: q('.propio'),
-           barra: q('.propio input'), pick: q('.pick'), file: null, url: '', nombre: '', etiqueta: '' };
+           barra: q('.propio input'), pick: q('.pick'), file: null, url: '', nombre: '', etiqueta: '', fps: FPS };
 });
 
 let lib = {}, raiz = null, T = 0, offset = 0, modo = '', playing = false, speed = 1, loop = [null, null], manual = false;
@@ -226,12 +226,46 @@ for (const g of ['medir', 'alinear', 'repetir']) $(g + 'B').onclick = () => abri
 function poner(i, file, nombre, etiqueta) {
   const s = S[i];
   if (s.url) URL.revokeObjectURL(s.url);
-  Object.assign(s, { file, nombre, etiqueta, url: file ? URL.createObjectURL(file) : '' });
+  Object.assign(s, { file, nombre, etiqueta, fps: FPS, url: file ? URL.createObjectURL(file) : '' });
+  if (file) cuadros(file).then(f => { if (s.file === file) s.fps = f; });
   s.titulo.textContent = s.titulo.title = file ? etiqueta : `${etiqueta} · Sin video`;
   s.error.textContent = ''; s.error.hidden = true;
   if (file) s.video.src = s.url; else s.video.removeAttribute('src');
   s.video.load();
 }
+// Cuadros por segundo según la cabecera del MP4/MOV; si no se puede leer (WebM), 60
+async function cuadros(file) {
+  const leer = async (a, b) => new DataView(await file.slice(a, b).arrayBuffer());
+  try {
+    for (let o = 0, n; o + 16 <= file.size; o += n) {
+      const c = await leer(o, o + 16);
+      n = c.getUint32(0) === 1 ? Number(c.getBigUint64(8)) : c.getUint32(0) || file.size - o;
+      if (n < 8) break;
+      if (c.getUint32(4) !== 0x6D6F6F76) continue;                 // moov
+      const v = await leer(o, o + n);
+      const hijas = ([a, b], tipo) => {
+        const lista = [];
+        for (let i = a, m; i + 8 <= b && (m = v.getUint32(i)) >= 8; i += m)
+          if ([0, 1, 2, 3].every(k => v.getUint8(i + 4 + k) === tipo.charCodeAt(k))) lista.push([i + 8, Math.min(i + m, b)]);
+        return lista;
+      };
+      for (const trak of hijas([8, v.byteLength], 'trak')) {
+        const [mdia] = hijas(trak, 'mdia'), [[h]] = hijas(mdia, 'hdlr'), [[d]] = hijas(mdia, 'mdhd');
+        if (v.getUint32(h + 8) !== 0x76696465) continue;           // vide
+        const [t] = hijas(hijas(hijas(mdia, 'minf')[0], 'stbl')[0], 'stts')[0];
+        let veces = 0, dura = 0;                                   // la duración de cuadro más repetida
+        for (let i = 0; i < v.getUint32(t + 4); i++)
+          if (v.getUint32(t + 8 + i * 8) > veces) { veces = v.getUint32(t + 8 + i * 8); dura = v.getUint32(t + 12 + i * 8); }
+        const fps = v.getUint32(d + (v.getUint8(d) ? 20 : 12)) / dura;
+        return fps >= 1 && fps <= 1000 ? fps : FPS;
+      }
+    }
+  } catch {}
+  return FPS;
+}
+// Centro del cuadro que está a n del actual: en el borde, el redondeo podría mostrar el vecino
+const saltar = (t, n, fps) => (Math.floor(t * fps + 1e-3) + n + 0.5) / fps;
+const rapido = () => activos().reduce((a, b) => b.fps > a.fps ? b : a);
 // Todo lo anotado se guarda por pareja de archivos
 const clave = () => S.some(s => s.file) && 'desfase:' + S.map(s => s.file ? [s.file.name, s.file.size, s.file.lastModified].join('|') : '').join('§');
 function guardar() {
@@ -312,7 +346,7 @@ S.forEach((s, i) => {
   v.ontimeupdate = () => { s.barra.value = v.currentTime; if (manual) pintarTiempo(); };
   v.onseeked = dibujar;
   s.barra.oninput = () => v.currentTime = +s.barra.value;
-  s.propio.querySelectorAll('button').forEach(b => b.onclick = () => v.currentTime = clamp(v.currentTime + b.dataset.f / FPS, 0, dur(s)));
+  s.propio.querySelectorAll('button').forEach(b => b.onclick = () => v.currentTime = clamp(saltar(v.currentTime, +b.dataset.f, s.fps), 0, dur(s)));
 });
 
 /* ---------- sincronía por aplauso ---------- */
@@ -427,12 +461,17 @@ $('fijar').onclick = () => {
   enlazar(true); fijar(b - a, 'manual'); seek(a);
   if (!solapan()) estado(NO_COINCIDEN, true);
 };
-const empujar = n => { const t = ahora(); fijar(offset + n / FPS, 'manual'); if (!manual) seek(t); };
+const empujar = n => { const t = ahora(); fijar(offset + n / rapido().fps, 'manual'); if (!manual) seek(t); };
 $('menos').onclick = () => empujar(-1);
 $('mas').onclick = () => empujar(1);
 
 /* ---------- transporte y teclado ---------- */
-const paso = n => { pausa(); seek(T + n / FPS); };
+const paso = n => {
+  if (!activos().length) return;
+  pausa();
+  const s = rapido();
+  seek(saltar(T + desf(s), n, s.fps) - desf(s));
+};
 function bucle(i) {
   const t = ahora();
   if (i === 1 && t <= (loop[0] ?? -1) + 0.1) return estado('«Hasta aquí» debe ir después de «Desde aquí»', true);
@@ -611,7 +650,8 @@ $('exportar').onclick = async () => {
   const g = c.getContext('2d');
   const tipo = ['video/mp4;codecs=avc1.640028', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
   const partes = [], nombres = [...new Set(a.map(s => s.nombre))].join('_vs_');
-  const archivo = nombres.replace(/[<>:"/\\|?*]+/g, '-') + (tipo.includes('mp4') ? '.mp4' : '.webm');
+  const parte = `_${ini.toFixed(1)}-${fin.toFixed(1)}s` + (speed === 1 ? '' : `_x${speed}`);   // cada tramo, su nombre
+  const archivo = nombres.replace(/[<>:"/\\|?*]+/g, '-') + parte + (tipo.includes('mp4') ? '.mp4' : '.webm');
   let grabador = null, antes = 0, hueco = 0;
   const yo = exp = {
     cuadro() {

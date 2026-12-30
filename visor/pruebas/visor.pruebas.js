@@ -24,6 +24,17 @@ function video(nombre, ms, palmada, ruido) {
       await page.waitForFunction(i => S[i].error.textContent || (S[i].video.readyState >= 2 && !S[i].video.seeking), i);
     };
 
+    // cuadros por segundo de la cabecera: MP4 mínimo con pista de audio delante, y 60 si no se puede leer
+    assert.deepStrictEqual(await page.evaluate(async () => {
+      const n32 = (...n) => n.flatMap(x => [x >>> 24, x >>> 16 & 255, x >>> 8 & 255, x & 255]);
+      const caja = (t, ...c) => { const d = c.flat(); return [...n32(d.length + 8), ...[...t].map(x => x.charCodeAt(0)), ...d]; };
+      const pista = (tipo, escala, ...stts) => caja('trak', caja('mdia', caja('mdhd', n32(0, 0, 0, escala, 0, 0)),
+        caja('hdlr', n32(0, 0), [...tipo].map(x => x.charCodeAt(0))), caja('minf', caja('stbl', caja('stts', n32(0, stts.length / 2, ...stts))))));
+      const mp4 = (...v) => new File([new Uint8Array([...caja('ftyp', n32(0, 0)), ...caja('moov', pista('soun', 48000, 99, 1024), pista('vide', ...v))])], 'x.mp4');
+      const f = await Promise.all([mp4(60000, 500, 1001), mp4(90000, 1, 2317, 4022, 3003), new File(['no es un video, solo texto'], 'x.webm')].map(cuadros));
+      return f.map(x => +x.toFixed(2));
+    }), [59.94, 29.97, 60]);
+
     await cargar(0, 'fuera.webm'); await cargar(1, 'dentro.webm'); await estado('Alineado por sonido');
     const offset = await page.evaluate(() => offset);
     assert(Math.abs(offset - 1.37) < 0.02, 'sincronía ' + offset);
